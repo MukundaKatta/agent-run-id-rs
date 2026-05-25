@@ -1,0 +1,12 @@
+[package]
+name = "agent-run-id"
+version = "0.1.0"
+edition = "2021"
+description = "Generate and propagate correlation run IDs through agent sessions and HTTP headers"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/agent-run-id-rs"
+keywords = ["agent", "run-id", "tracing", "correlation", "headers"]
+categories = ["api-bindings"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
