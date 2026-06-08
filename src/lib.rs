@@ -16,6 +16,19 @@ let headers = inject_headers(&ctx, &HashMap::new());
 let recovered = extract_headers(&headers).unwrap();
 assert_eq!(recovered.run_id, ctx.run_id);
 ```
+
+Establish a run for the current thread (creating one only if absent) and read
+the header names without hardcoding them:
+
+```rust
+use agent_run_id::{current_or_new, header_names, clear_current};
+
+let ctx = current_or_new();
+let (run_header, parent_header) = header_names();
+assert_eq!(run_header, "X-Run-Id");
+assert!(!ctx.run_id.is_empty());
+clear_current();
+```
 */
 
 use std::collections::HashMap;
@@ -34,7 +47,9 @@ fn new_uuid() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(42)
-        ^ (COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(6364136223846793005));
+        ^ (COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(6364136223846793005));
     let mut x = seed.wrapping_add(0x9e3779b97f4a7c15);
     let mut bytes = [0u8; 16];
     for chunk in bytes.chunks_mut(8) {
@@ -126,25 +141,52 @@ impl RunContext {
 use std::cell::RefCell;
 
 thread_local! {
-    static CURRENT: RefCell<Option<RunContext>> = RefCell::new(None);
+    static CURRENT: RefCell<Option<RunContext>> = const { RefCell::new(None) };
 }
 
+/// Set the current thread's active [`RunContext`], replacing any existing one.
 pub fn set_current(ctx: RunContext) {
     CURRENT.with(|c| *c.borrow_mut() = Some(ctx));
 }
 
+/// Return a clone of the current thread's active [`RunContext`], if any.
 pub fn get_current() -> Option<RunContext> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// Clear the current thread's active [`RunContext`].
 pub fn clear_current() {
     CURRENT.with(|c| *c.borrow_mut() = None);
 }
 
+/// Return the current thread's [`RunContext`], creating and installing a fresh
+/// top-level one if none is set yet.
+///
+/// This is convenient at the entry point of a request or task where you want a
+/// run ID to exist without caring whether one was propagated in.
+pub fn current_or_new() -> RunContext {
+    if let Some(ctx) = get_current() {
+        return ctx;
+    }
+    let ctx = RunContext::new(None);
+    set_current(ctx.clone());
+    ctx
+}
+
 // ---- HTTP header propagation -----------------------------------------------
 
-const HEADER_RUN_ID: &str = "X-Run-Id";
-const HEADER_PARENT_RUN_ID: &str = "X-Parent-Run-Id";
+/// HTTP header carrying the run ID (`X-Run-Id`).
+pub const HEADER_RUN_ID: &str = "X-Run-Id";
+/// HTTP header carrying the parent run ID (`X-Parent-Run-Id`).
+pub const HEADER_PARENT_RUN_ID: &str = "X-Parent-Run-Id";
+
+/// Return the header names this crate reads and writes: `(run_id, parent_run_id)`.
+///
+/// Useful for configuring proxies, allow-lists, or tracing middleware without
+/// hardcoding the literal strings.
+pub fn header_names() -> (&'static str, &'static str) {
+    (HEADER_RUN_ID, HEADER_PARENT_RUN_ID)
+}
 
 /// Return a new header map with `X-Run-Id` (and optionally `X-Parent-Run-Id`) added.
 pub fn inject_headers(
@@ -163,13 +205,21 @@ pub fn inject_headers(
 ///
 /// Returns `None` if `X-Run-Id` is not present.
 pub fn extract_headers(headers: &HashMap<String, String>) -> Option<RunContext> {
-    let normalized: HashMap<String, &String> =
-        headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
-    let run_id = normalized.get(&HEADER_RUN_ID.to_ascii_lowercase())?.to_string();
+    let normalized: HashMap<String, &String> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    let run_id = normalized
+        .get(&HEADER_RUN_ID.to_ascii_lowercase())?
+        .to_string();
     let parent_id = normalized
         .get(&HEADER_PARENT_RUN_ID.to_ascii_lowercase())
         .map(|v| v.to_string());
-    Some(RunContext { run_id, parent_id, created_at: now_iso8601() })
+    Some(RunContext {
+        run_id,
+        parent_id,
+        created_at: now_iso8601(),
+    })
 }
 
 // ---- tests ----------------------------------------------------------------
@@ -294,5 +344,65 @@ mod tests {
     fn created_at_non_empty() {
         let ctx = RunContext::new(None);
         assert!(!ctx.created_at.is_empty());
+    }
+
+    #[test]
+    fn run_id_is_lowercase_hex() {
+        let ctx = RunContext::new(None);
+        assert_eq!(ctx.run_id.len(), 32);
+        assert!(ctx
+            .run_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn run_id_has_v4_version_and_variant_bits() {
+        // 32 hex chars -> 16 bytes. Byte 6 high nibble must be `4` (version),
+        // byte 8 high nibble must be one of 8/9/a/b (RFC 4122 variant).
+        let ctx = RunContext::new(None);
+        let version_nibble = ctx.run_id.as_bytes()[12] as char; // byte 6 high nibble
+        assert_eq!(version_nibble, '4', "UUID version nibble should be 4");
+        let variant_nibble = ctx.run_id.as_bytes()[16] as char; // byte 8 high nibble
+        assert!(
+            matches!(variant_nibble, '8' | '9' | 'a' | 'b'),
+            "UUID variant nibble was {variant_nibble}"
+        );
+    }
+
+    #[test]
+    fn header_names_match_constants() {
+        let (run, parent) = header_names();
+        assert_eq!(run, HEADER_RUN_ID);
+        assert_eq!(parent, HEADER_PARENT_RUN_ID);
+        assert_eq!(run, "X-Run-Id");
+        assert_eq!(parent, "X-Parent-Run-Id");
+    }
+
+    #[test]
+    fn current_or_new_installs_when_empty() {
+        clear_current();
+        let ctx = current_or_new();
+        // The freshly created context is now the thread's current one.
+        assert_eq!(get_current().unwrap().run_id, ctx.run_id);
+        clear_current();
+    }
+
+    #[test]
+    fn current_or_new_reuses_existing() {
+        clear_current();
+        let first = RunContext::new(None);
+        set_current(first.clone());
+        let got = current_or_new();
+        assert_eq!(got.run_id, first.run_id);
+        clear_current();
+    }
+
+    #[test]
+    fn extract_headers_uses_public_constants() {
+        let ctx = RunContext::new(Some("p".to_owned()));
+        let headers = inject_headers(&ctx, &HashMap::new());
+        assert_eq!(headers[HEADER_RUN_ID], ctx.run_id);
+        assert_eq!(headers[HEADER_PARENT_RUN_ID], "p");
     }
 }
